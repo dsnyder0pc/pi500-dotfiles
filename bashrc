@@ -167,8 +167,10 @@ fi
 # --------------------------------------------------------
 
 
-# Added by Antigravity CLI installer
-export PATH="/home/dsnyder/.local/bin:$PATH"
+# NOTE: the Antigravity CLI installer appends a PATH line with an absolute
+# /home/<user>/.local/bin here. It is redundant -- the idempotent block above
+# already adds "$HOME/.local/bin" -- and hardcodes one user's home directory,
+# so delete it again if the installer puts it back.
 
 if [ -x "$HOME/bin/monitor_audiolinux" ]; then
   echo ""

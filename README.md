@@ -87,7 +87,7 @@ Both setup scripts install `ufw` and open the ports `mosh` needs:
 
   * `22/tcp` — `mosh` still uses SSH to start a session.
   * `60000:61000/udp` — the roaming `mosh` connection itself, restricted to the
-    subnet on the default route (auto-detected, e.g. `172.16.8.0/24`).
+    subnet on the default route (auto-detected, e.g. `192.168.1.0/24`).
 
 The firewall is then enabled if it was not already active. Because the SSH rule is
 added first, running this over an existing SSH session will not lock you out.
