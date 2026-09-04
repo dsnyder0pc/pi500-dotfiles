@@ -283,3 +283,26 @@ wifi() {
   fi
   sudo nmcli radio wifi "$1"
 }
+
+rdap() {
+    if [ -z "$1" ]; then
+        echo "Usage: rdap <domain>"
+        return 1
+    fi
+
+    curl -sL "https://rdap.org/domain/$1" | jq -r '
+        if .errorCode then
+            "Error: " + (.title // "Not Found") + " (" + (.description[0] // "") + ")"
+        else
+            "Domain Name:       " + (.ldhName // "N/A"),
+            "Registrar:         " + ((.entities[]? | select(.roles[]? == "registrar") | (.vcardArray[1][]? | select(.[0] == "fn") | .[3]) // .handle) // "N/A"),
+            "Registered On:     " + ((.events[]? | select(.eventAction == "registration") | .eventDate) // "N/A"),
+            "Expires On:        " + ((.events[]? | select(.eventAction == "expiration") | .eventDate) // "N/A"),
+            "Updated On:        " + ((.events[]? | select(.eventAction == "last changed") | .eventDate) // "N/A"),
+            "Status:            " + ((.status // []) | join(", ")),
+            "Name Servers:      " + ((.nameservers // []) | map(.ldhName) | join("\n                    "))
+        end
+    '
+}
+
+export DISABLE_AUTOUPDATER=1
