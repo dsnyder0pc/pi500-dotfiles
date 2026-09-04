@@ -34,7 +34,7 @@ NAV_REPO="https://github.com/christoomey/vim-tmux-navigator.git"
 # List of build dependencies and development tools (split into common/GUI and Pacman/AUR)
 PACMAN_COMMON_DEPS=(
   base-devel git zlib bzip2 xz expat libffi openssl ncurses readline util-linux db gdbm sqlite
-  vim keychain shellcheck tmux mosh tk curl jq yq mariadb nginx uwsgi uwsgi-plugin-python bc
+  vim keychain shellcheck tmux mosh tk curl jq yq mariadb nginx uwsgi uwsgi-plugin-python bc ufw
 )
 
 AUR_COMMON_DEPS=(
@@ -60,11 +60,17 @@ fi
 
 # Support manual override via flags
 NONINTERACTIVE=false
+FIREWALL=true
+MOSH_OPEN=false
+LAN_SUBNET="${LAN_SUBNET:-}"
 for arg in "$@"; do
   case $arg in
     --headless|--no-gui) HEADLESS=true ;;
     --gui) HEADLESS=false ;;
     -y|--non-interactive|--batch) NONINTERACTIVE=true ;;
+    --no-firewall) FIREWALL=false ;;
+    --mosh-open) MOSH_OPEN=true ;;
+    --lan-subnet=*) LAN_SUBNET="${arg#*=}" ;;
   esac
 done
 
@@ -83,6 +89,14 @@ fi
 # Function to check if a package is installed via pacman (either package or group)
 is_pacman_installed() {
   pacman -Qq "$1" &>/dev/null || pacman -Qg "$1" &>/dev/null
+}
+
+# Function to detect the subnet attached to the default route (e.g. 192.168.1.0/24)
+detect_lan_subnet() {
+  local iface
+  iface=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+  [ -n "$iface" ] || return 1
+  ip -4 route show dev "$iface" scope link proto kernel 2>/dev/null | awk '{print $1; exit}'
 }
 
 # Function to detect the available AUR helper
@@ -195,6 +209,53 @@ fi
 if is_pacman_installed "nginx"; then
   echo "   Enabling and starting NGINX service..."
   sudo systemctl enable --now nginx
+fi
+echo ""
+
+# 1c. Configure the Firewall for SSH and mosh (Idempotent)
+echo "1c. Configuring the firewall (ufw) for SSH and mosh..."
+if [ "$FIREWALL" != true ]; then
+  echo "   Skipping firewall configuration (--no-firewall)."
+elif ! command -v ufw &>/dev/null; then
+  echo "   WARNING: ufw is not installed. Skipping firewall configuration."
+else
+  # mosh still uses SSH to start a session, so keep 22/tcp open before anything else.
+  echo "   Allowing SSH (22/tcp)..."
+  sudo ufw allow 22/tcp
+
+  # mosh-server picks a UDP port in 60000:61000 for the roaming connection itself.
+  MOSH_SOURCE="$LAN_SUBNET"
+  if [ -z "$MOSH_SOURCE" ] && [ "$MOSH_OPEN" != true ]; then
+    MOSH_SOURCE=$(detect_lan_subnet)
+  fi
+
+  if [ "$MOSH_OPEN" = true ]; then
+    echo "   Allowing mosh (60000:61000/udp) from any address."
+    sudo ufw allow 60000:61000/udp
+  elif [ -n "$MOSH_SOURCE" ]; then
+    echo "   Allowing mosh (60000:61000/udp) from $MOSH_SOURCE..."
+    sudo ufw allow from "$MOSH_SOURCE" to any port 60000:61000 proto udp
+  else
+    echo "   WARNING: Could not detect the local subnet, so mosh's UDP range was left closed."
+    echo "            Re-run with --lan-subnet=<CIDR>, or --mosh-open to accept any source."
+  fi
+
+  if sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
+    echo "   ufw is already active."
+  else
+    echo "   Enabling ufw (SSH was allowed above, so this will not lock out a remote session)..."
+    sudo ufw --force enable
+  fi
+
+  # On Arch the ufw unit also has to be enabled so the rules survive a reboot.
+  sudo systemctl enable ufw
+
+  # mosh cannot bootstrap a session without a running SSH server.
+  if command -v systemctl &>/dev/null && \
+     ! systemctl is-active --quiet sshd && ! systemctl is-active --quiet ssh; then
+    echo "   NOTE: no SSH server appears to be running; mosh needs one to start a session."
+    echo "         Enable it with: sudo systemctl enable --now sshd"
+  fi
 fi
 echo ""
 

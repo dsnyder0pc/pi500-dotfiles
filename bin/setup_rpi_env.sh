@@ -36,7 +36,7 @@ APT_COMMON_DEPS=(
   git build-essential autoconf automake libtool zlib1g-dev libbz2-dev liblzma-dev libexpat1-dev libffi-dev \
   libssl-dev libncurses5-dev libncursesw5-dev libreadline-dev uuid-dev libdb-dev libgdbm-dev libsqlite3-dev \
   vim vile vile-common vile-filters keychain shellcheck ncal tmux mosh tk tk-dev curl \
-  jq yq bc \
+  jq yq bc ufw \
   mariadb-server mariadb-client nginx uwsgi uwsgi-plugin-python3
 )
 
@@ -55,11 +55,17 @@ fi
 
 # Support manual override via flags
 NONINTERACTIVE=false
+FIREWALL=true
+MOSH_OPEN=false
+LAN_SUBNET="${LAN_SUBNET:-}"
 for arg in "$@"; do
   case $arg in
     --headless|--no-gui) HEADLESS=true ;;
     --gui) HEADLESS=false ;;
     -y|--non-interactive|--batch) NONINTERACTIVE=true ;;
+    --no-firewall) FIREWALL=false ;;
+    --mosh-open) MOSH_OPEN=true ;;
+    --lan-subnet=*) LAN_SUBNET="${arg#*=}" ;;
   esac
 done
 
@@ -72,6 +78,14 @@ else
 fi
 
 # --- Utility Functions ---
+
+# Function to detect the subnet attached to the default route (e.g. 192.168.1.0/24)
+detect_lan_subnet() {
+  local iface
+  iface=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+  [ -n "$iface" ] || return 1
+  ip -4 route show dev "$iface" scope link proto kernel 2>/dev/null | awk '{print $1; exit}'
+}
 
 # Function to check if a package is installed via apt
 is_apt_installed() {
@@ -96,6 +110,50 @@ if [ ${#DEPS_NEEDED[@]} -ne 0 ]; then
   sudo apt install -y "${DEPS_NEEDED[@]}"
 else
   echo "   All required APT packages are already installed."
+fi
+echo ""
+
+# 1b. Configure the Firewall for SSH and mosh (Idempotent)
+echo "1b. Configuring the firewall (ufw) for SSH and mosh..."
+if [ "$FIREWALL" != true ]; then
+  echo "   Skipping firewall configuration (--no-firewall)."
+elif ! command -v ufw &>/dev/null; then
+  echo "   WARNING: ufw is not installed. Skipping firewall configuration."
+else
+  # mosh still uses SSH to start a session, so keep 22/tcp open before anything else.
+  echo "   Allowing SSH (22/tcp)..."
+  sudo ufw allow 22/tcp
+
+  # mosh-server picks a UDP port in 60000:61000 for the roaming connection itself.
+  MOSH_SOURCE="$LAN_SUBNET"
+  if [ -z "$MOSH_SOURCE" ] && [ "$MOSH_OPEN" != true ]; then
+    MOSH_SOURCE=$(detect_lan_subnet)
+  fi
+
+  if [ "$MOSH_OPEN" = true ]; then
+    echo "   Allowing mosh (60000:61000/udp) from any address."
+    sudo ufw allow 60000:61000/udp
+  elif [ -n "$MOSH_SOURCE" ]; then
+    echo "   Allowing mosh (60000:61000/udp) from $MOSH_SOURCE..."
+    sudo ufw allow from "$MOSH_SOURCE" to any port 60000:61000 proto udp
+  else
+    echo "   WARNING: Could not detect the local subnet, so mosh's UDP range was left closed."
+    echo "            Re-run with --lan-subnet=<CIDR>, or --mosh-open to accept any source."
+  fi
+
+  if sudo ufw status 2>/dev/null | grep -q '^Status: active'; then
+    echo "   ufw is already active."
+  else
+    echo "   Enabling ufw (SSH was allowed above, so this will not lock out a remote session)..."
+    sudo ufw --force enable
+  fi
+
+  # mosh cannot bootstrap a session without a running SSH server.
+  if command -v systemctl &>/dev/null && \
+     ! systemctl is-active --quiet sshd && ! systemctl is-active --quiet ssh; then
+    echo "   NOTE: no SSH server appears to be running; mosh needs one to start a session."
+    echo "         Enable it with: sudo systemctl enable --now ssh"
+  fi
 fi
 echo ""
 

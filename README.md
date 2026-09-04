@@ -60,7 +60,8 @@ By default, these scripts automatically detect if the system is headless (e.g., 
 
 The scripts perform the following actions:
 
-  * Installs system dependencies (`base-devel`/`build-essential`, `vim`, `tmux`, `tk`, `curl`, `nginx`, `mariadb`, `uwsgi`, etc. + Wayland/GUI tools if not headless).
+  * Installs system dependencies (`base-devel`/`build-essential`, `vim`, `tmux`, `mosh`, `ufw`, `tk`, `curl`, `nginx`, `mariadb`, `uwsgi`, etc. + Wayland/GUI tools if not headless).
+  * Configures the **ufw** firewall for SSH and **mosh** (see below).
   * Installs and configures **pyenv**.
   * Installs the **latest stable Python 3.x** and sets it as the global default.
   * Installs Python web stack and dev tools (`pylint`, `pytest`, `Flask`, `pymysql`, `requests`, `cryptography`, etc.).
@@ -78,6 +79,29 @@ bash ~/src/pi500-dotfiles/bin/setup_arch_env.sh
 # To force headless mode, pass: bash ~/src/pi500-dotfiles/bin/setup_rpi_env.sh --headless
 bash ~/src/pi500-dotfiles/bin/setup_rpi_env.sh
 ```
+
+### 4\. Firewall Rules for `mosh`
+
+Both setup scripts install `ufw` and open the ports `mosh` needs:
+
+  * `22/tcp` — `mosh` still uses SSH to start a session.
+  * `60000:61000/udp` — the roaming `mosh` connection itself, restricted to the
+    subnet on the default route (auto-detected, e.g. `172.16.8.0/24`).
+
+The firewall is then enabled if it was not already active. Because the SSH rule is
+added first, running this over an existing SSH session will not lock you out.
+
+Flags (accepted by both scripts):
+
+| Flag | Effect |
+| --- | --- |
+| `--lan-subnet=<CIDR>` | Allow `mosh` from this subnet instead of the auto-detected one. Also settable via the `LAN_SUBNET` environment variable. |
+| `--mosh-open` | Allow `mosh` from **any** address rather than a single subnet. |
+| `--no-firewall` | Skip firewall configuration entirely. |
+
+> **Note:** `mosh` needs a running SSH server to bootstrap a session. The scripts
+> report if one is not running, but do not enable it for you:
+> `sudo systemctl enable --now sshd` (`ssh` on Raspberry Pi OS / Debian).
 
 -----
 
