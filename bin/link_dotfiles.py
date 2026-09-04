@@ -39,6 +39,7 @@ def is_headless(args=None):
 # Dictionary mapping: {Repo_Path_Fragment: Destination_Path}
 FILES_TO_LINK = {
     "bashrc": Path.home() / ".bashrc",
+    "bin/claude-safe-update": Path.home() / "bin" / "claude-safe-update",
     "bash_aliases": Path.home() / ".bash_aliases",
     "gemini/antigravity-cli/settings.json": Path.home() / ".gemini" / "antigravity-cli" / "settings.json",
     "gitconfig": Path.home() / ".gitconfig",

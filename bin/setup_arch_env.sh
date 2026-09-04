@@ -35,6 +35,7 @@ NAV_REPO="https://github.com/christoomey/vim-tmux-navigator.git"
 PACMAN_COMMON_DEPS=(
   base-devel git zlib bzip2 xz expat libffi openssl ncurses readline util-linux db gdbm sqlite
   vim keychain shellcheck tmux mosh tk curl jq yq mariadb nginx uwsgi uwsgi-plugin-python bc ufw
+  bubblewrap
 )
 
 AUR_COMMON_DEPS=(

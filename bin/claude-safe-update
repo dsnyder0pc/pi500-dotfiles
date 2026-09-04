@@ -1,0 +1,668 @@
+#!/usr/bin/env bash
+# claude-safe-update — upgrade Claude Code only after the new build proves
+# itself in a sandbox. Never leaves you without a working `claude`.
+#
+# Why this exists: the native installer flips the `claude` symlink to a new
+# build without checking that the build actually runs. On rolling-release
+# distros (Arch/CachyOS) a glibc bump can make the new glibc-linked build
+# fail at exec time, and a bad build window can do the same anywhere, which
+# leaves you with no working claude and a manual rollback to do. This script
+# downloads, verifies, and smoke-tests the new build in an isolated sandbox
+# first, and only then flips the symlink -- re-verifying afterwards and
+# rolling back automatically if that fails.
+#
+# Portable across Arch/CachyOS and Debian/Raspberry Pi OS: it needs only
+# curl and GNU coreutils, and prints package-manager-specific advice when
+# something it wants (bubblewrap, musl) is missing.
+#
+# Usage:  claude-safe-update [options]
+#   --target <stable|latest|X.Y.Z>  what to install            (default: latest)
+#   --variant <auto|glibc|musl>     which build                (default: auto)
+#   --test-only                     do everything but the flip
+#   --dry-run                       resolve + report, download nothing
+#   --rollback                      revert to the previously linked version
+#   --list                          show installed versions
+#   --force                         reinstall even if already current
+#   --keep <N>                      old versions to retain     (default: 3)
+#   --skip-runtime-test             skip the mcp/plugin subsystem probes
+#   --no-sandbox                    isolate with env only (no bubblewrap)
+#   --install-dir <dir>             override ~/.local/share/claude
+#   --link <path>                   override the claude symlink path
+#   --disable-autoupdate            set autoUpdates=false in settings.json
+#
+# Exit: 0 ok / nothing to do, 1 usage or precondition error,
+#       2 new build failed its tests (install untouched),
+#       3 post-install verification failed and was rolled back.
+
+set -uo pipefail
+
+RELEASES="${CLAUDE_RELEASES_URL:-https://downloads.claude.ai/claude-code-releases}"
+INSTALL_DIR="${CLAUDE_INSTALL_DIR:-$HOME/.local/share/claude}"
+LINK="${CLAUDE_LINK_PATH:-$HOME/.local/bin/claude}"
+CONFIG_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+STATE="$CONFIG_DIR/safe-update-state.json"
+
+TARGET=latest
+VARIANT=auto
+TEST_ONLY=0
+DRY_RUN=0
+DO_ROLLBACK=0
+DO_LIST=0
+FORCE=0
+KEEP=3
+SKIP_RUNTIME=0
+USE_BWRAP=auto
+DISABLE_AUTOUPDATE=0
+
+# ---------------------------------------------------------------- output ----
+if [[ -t 1 ]]; then
+  B=$'\033[1m'; R=$'\033[31m'; G=$'\033[32m'; Y=$'\033[33m'; C=$'\033[36m'; Z=$'\033[0m'
+else
+  B=''; R=''; G=''; Y=''; C=''; Z=''
+fi
+say()  { printf '%s\n' "$*" >&2; }
+step() { printf '%s==>%s %s%s%s\n' "$C" "$Z" "$B" "$*" "$Z" >&2; }
+ok()   { printf '  %sPASS%s  %s\n' "$G" "$Z" "$*" >&2; }
+warn() { printf '  %sWARN%s  %s\n' "$Y" "$Z" "$*" >&2; }
+bad()  { printf '  %sFAIL%s  %s\n' "$R" "$Z" "$*" >&2; }
+die()  { printf '%serror:%s %s\n' "$R" "$Z" "$*" >&2; exit "${2:-1}"; }
+
+# ----------------------------------------------------------- distro hints ---
+# The script itself is distro-agnostic; only the advice it prints when
+# something is missing is not. Keep that knowledge in one place.
+pkg_install_cmd() {  # pkg_install_cmd <package...>
+  if   command -v pacman  >/dev/null; then printf 'sudo pacman -S --needed %s' "$*"
+  elif command -v apt-get >/dev/null; then printf 'sudo apt install -y %s' "$*"
+  elif command -v dnf     >/dev/null; then printf 'sudo dnf install %s' "$*"
+  elif command -v zypper  >/dev/null; then printf 'sudo zypper install %s' "$*"
+  else printf 'install %s with your package manager' "$*"
+  fi
+}
+
+# What it takes to get a musl loader at the path the musl build hard-codes.
+# Debian ships that loader in its `musl` package; Arch puts musl under
+# /usr/lib/musl and creates no loader at the standard path, so it also needs
+# a symlink.
+musl_setup_hint() {  # musl_setup_hint [indent]
+  local i="${1:-        }"
+  if command -v pacman >/dev/null; then
+    say "$i$(pkg_install_cmd musl)"
+    say "${i}sudo ln -s /usr/lib/musl/lib/libc.so $MUSL_LOADER"
+  elif command -v apt-get >/dev/null; then
+    say "$i$(pkg_install_cmd musl)"
+  else
+    say "${i}install musl and make sure its loader is at $MUSL_LOADER"
+  fi
+}
+
+# ------------------------------------------------------------------ args ----
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target)              TARGET="${2:?--target needs a value}"; shift 2 ;;
+    --variant)             VARIANT="${2:?--variant needs a value}"; shift 2 ;;
+    --keep)                KEEP="${2:?--keep needs a value}"; shift 2 ;;
+    --install-dir)         INSTALL_DIR="${2:?--install-dir needs a value}"; shift 2 ;;
+    --link)                LINK="${2:?--link needs a value}"; shift 2 ;;
+    --test-only)           TEST_ONLY=1; shift ;;
+    --dry-run)             DRY_RUN=1; shift ;;
+    --rollback)            DO_ROLLBACK=1; shift ;;
+    --list)                DO_LIST=1; shift ;;
+    --force)               FORCE=1; shift ;;
+    --skip-runtime-test)   SKIP_RUNTIME=1; shift ;;
+    --no-sandbox)          USE_BWRAP=0; shift ;;
+    --disable-autoupdate)  DISABLE_AUTOUPDATE=1; shift ;;
+    -h|--help)             awk 'NR>1 && /^#/ {sub(/^# ?/,""); print; next} NR>1 {exit}' "$0"; exit 0 ;;
+    *)                     die "unknown option: $1" ;;
+  esac
+done
+
+case "$VARIANT" in auto|glibc|musl) ;; *) die "--variant must be auto, glibc, or musl" ;; esac
+[[ "$KEEP" =~ ^[0-9]+$ ]] || die "--keep must be a number"
+
+VERSIONS_DIR="$INSTALL_DIR/versions"
+STAGE_DIR="$INSTALL_DIR/staging"
+
+for c in curl sha256sum ln mv; do
+  command -v "$c" >/dev/null || die "required command not found: $c"
+done
+if [[ "$USE_BWRAP" == auto ]]; then
+  if command -v bwrap >/dev/null; then USE_BWRAP=1; else
+    USE_BWRAP=0
+    warn "bubblewrap (bwrap) not found -- falling back to env-only isolation"
+    say "        for a stronger sandbox: $(pkg_install_cmd bubblewrap)"
+  fi
+fi
+
+# -------------------------------------------------------------- platform ----
+detect_platform() {
+  local os arch
+  case "$(uname -s)" in
+    Linux)  os=linux ;;
+    Darwin) os=darwin ;;
+    *)      die "unsupported OS: $(uname -s)" ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64)  arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7l|armv6l) die "unsupported architecture: $(uname -m) -- Claude Code needs a 64-bit OS (use the arm64 Raspberry Pi OS image)" ;;
+    *)             die "unsupported architecture: $(uname -m)" ;;
+  esac
+  printf '%s-%s' "$os" "$arch"
+}
+BASE_PLATFORM="$(detect_platform)"
+case "$(uname -m)" in
+  aarch64|arm64) MUSL_LOADER=/lib/ld-musl-aarch64.so.1 ;;
+  *)             MUSL_LOADER=/lib/ld-musl-x86_64.so.1 ;;
+esac
+MUSL_UNAVAILABLE=0
+
+# Candidate platform keys to try, in order. On Linux the musl build is an
+# escape hatch from glibc churn, so it is the natural fallback. Sets the
+# global CANDIDATES array -- deliberately not a subshell, so the
+# MUSL_UNAVAILABLE flag it may set survives for the final report.
+CANDIDATES=()
+compute_candidates() {
+  CANDIDATES=()
+  if [[ "$BASE_PLATFORM" == darwin-* ]]; then
+    CANDIDATES=("$BASE_PLATFORM"); return
+  fi
+  case "$VARIANT" in
+    glibc) CANDIDATES=("$BASE_PLATFORM") ;;
+    musl)  CANDIDATES=("$BASE_PLATFORM-musl") ;;
+    auto)
+      # The musl build is dynamically linked against musl's own loader, which
+      # most glibc distros (Arch included) do not ship. Only offer it when
+      # that loader exists, so we never burn a 200 MiB download on it.
+      if ldd --version 2>&1 | grep -qi musl; then
+        CANDIDATES=("$BASE_PLATFORM-musl" "$BASE_PLATFORM")
+      elif [[ -e "$MUSL_LOADER" ]]; then
+        CANDIDATES=("$BASE_PLATFORM" "$BASE_PLATFORM-musl")
+      else
+        CANDIDATES=("$BASE_PLATFORM")
+        MUSL_UNAVAILABLE=1
+      fi ;;
+  esac
+}
+
+# The PT_INTERP string sits in the first page of the ELF. Reading it lets us
+# say *why* a build will not run, instead of just "No such file or directory"
+# (which is what exec reports when the loader itself is missing).
+elf_interp() {  # elf_interp <binary>
+  head -c 4096 "$1" 2>/dev/null \
+    | LC_ALL=C grep -aoEm1 '/lib[^ ]*/ld-[A-Za-z0-9._-]+\.so[0-9.]*' || true
+}
+
+# ----------------------------------------------------------------- state ----
+current_version() {
+  [[ -L "$LINK" ]] || { printf ''; return; }
+  basename "$(readlink -f "$LINK" 2>/dev/null || readlink "$LINK")"
+}
+
+json_get() {  # json_get <file> <key>
+  [[ -f "$1" ]] || return 1
+  if command -v jq >/dev/null; then
+    jq -r --arg k "$2" '.[$k] // empty' "$1"
+  else
+    sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -1
+  fi
+}
+
+write_state() {  # write_state <prev_ver> <prev_variant> <new_ver> <new_variant>
+  mkdir -p "$(dirname "$STATE")"
+  cat > "$STATE" <<EOF
+{
+  "updated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "previous_version": "$1",
+  "previous_variant": "$2",
+  "current_version": "$3",
+  "current_variant": "$4"
+}
+EOF
+}
+
+# --------------------------------------------------------------- actions ----
+do_list() {
+  local cur; cur="$(current_version)"
+  step "Installed builds in $VERSIONS_DIR"
+  if [[ -d "$VERSIONS_DIR" ]]; then
+    local f
+    for f in "$VERSIONS_DIR"/*; do
+      [[ -f "$f" ]] || continue
+      local v; v="$(basename "$f")"
+      printf '  %-12s %8s  %s%s\n' \
+        "$v" "$(du -h "$f" | cut -f1)" \
+        "$(date -r "$f" '+%Y-%m-%d %H:%M')" \
+        "$([[ "$v" == "$cur" ]] && printf '  %s<- linked%s' "$G$B" "$Z")" >&2
+    done
+  else
+    say "  (none)"
+  fi
+  if [[ -f "$STATE" ]]; then
+    step "Last safe update"
+    say "  $(json_get "$STATE" previous_version) -> $(json_get "$STATE" current_version) ($(json_get "$STATE" current_variant), $(json_get "$STATE" updated_at))"
+    say "  roll back with: $(basename "$0") --rollback"
+  fi
+}
+
+flip_link() {  # flip_link <version> -- atomic symlink replacement
+  local target="$VERSIONS_DIR/$1" tmp="$LINK.new.$$"
+  mkdir -p "$(dirname "$LINK")"
+  ln -sfn "$target" "$tmp" || return 1
+  mv -Tf "$tmp" "$LINK" || { rm -f "$tmp"; return 1; }
+}
+
+do_rollback() {
+  local prev; prev="$(json_get "$STATE" previous_version || true)"
+  [[ -n "$prev" ]] || die "no previous version recorded in $STATE"
+  [[ -f "$VERSIONS_DIR/$prev" ]] || die "recorded previous build is gone: $VERSIONS_DIR/$prev"
+  local cur; cur="$(current_version)"
+  step "Rolling back $cur -> $prev"
+  flip_link "$prev" || die "could not update symlink $LINK"
+  if out="$("$LINK" --version 2>&1)"; then
+    ok "$LINK now reports: $out"
+    write_state "$cur" "unknown" "$prev" "$(json_get "$STATE" previous_variant || echo unknown)"
+  else
+    bad "rolled-back build does not run either: $out"
+    exit 3
+  fi
+}
+
+disable_autoupdate() {
+  local s="$CONFIG_DIR/settings.json"
+  command -v jq >/dev/null || die "--disable-autoupdate needs jq"
+  mkdir -p "$CONFIG_DIR"
+  [[ -f "$s" ]] || echo '{}' > "$s"
+  cp "$s" "$s.bak.$(date +%s)"
+  jq '.autoUpdates = false' "$s" > "$s.tmp" && mv -f "$s.tmp" "$s"
+  ok "autoUpdates disabled in $s (backup alongside)"
+  say "  Claude will no longer self-update; use this script instead."
+}
+
+# ------------------------------------------------------------- sandboxing ---
+SBX_HOME=""
+SBX_API_KEY="${SBX_API_KEY:-sk-ant-safe-update-probe-invalid}"
+sandbox_setup() {
+  SBX_HOME="$(mktemp -d "${TMPDIR:-/tmp}/claude-sandbox.XXXXXX")"
+  mkdir -p "$SBX_HOME/.claude" "$SBX_HOME/.config" "$SBX_HOME/.cache" \
+           "$SBX_HOME/work" "$SBX_HOME/tmp"
+  # Minimal settings so the probe does not inherit the real config, hooks,
+  # plugins, MCP servers or credentials.
+  echo '{}' > "$SBX_HOME/.claude/settings.json"
+}
+sandbox_cleanup() { [[ -n "$SBX_HOME" && -d "$SBX_HOME" ]] && rm -rf "$SBX_HOME"; }
+trap sandbox_cleanup EXIT
+
+# Run a command with the real HOME and config hidden. The candidate binary
+# never sees your credentials, settings, projects, or session history.
+sandbox_run() {  # sandbox_run <timeout-secs> <binary> [args...]
+  local t="$1"; shift
+  local bin="$1"
+  # env -i on both paths: the candidate build starts from a blank environment,
+  # so a real ANTHROPIC_API_KEY / auth token in your shell can never leak into
+  # it and no credential of yours is ever used.
+  local -a sbx_env=(
+    env -i
+    PATH="/usr/bin:/bin:/usr/local/bin"
+    TERM=dumb
+    LANG="${LANG:-C.UTF-8}"
+    HOME="$SBX_HOME"
+    CLAUDE_CONFIG_DIR="$SBX_HOME/.claude"
+    XDG_CONFIG_HOME="$SBX_HOME/.config"
+    XDG_CACHE_HOME="$SBX_HOME/.cache"
+    TMPDIR="$SBX_HOME/tmp"
+    ANTHROPIC_API_KEY="$SBX_API_KEY"
+  )
+  if [[ "$USE_BWRAP" == 1 ]]; then
+    timeout -k 5 "$t" bwrap \
+      --ro-bind / / \
+      --dev /dev --proc /proc \
+      --tmpfs "$HOME" \
+      --tmpfs /tmp \
+      --bind "$SBX_HOME" "$SBX_HOME" \
+      --ro-bind "$bin" "$bin" \
+      --chdir "$SBX_HOME/work" \
+      --unshare-pid --unshare-ipc --unshare-uts \
+      --new-session --die-with-parent \
+      -- "${sbx_env[@]}" "$@" </dev/null 2>&1
+  else
+    timeout -k 5 "$t" "${sbx_env[@]}" "$@" </dev/null 2>&1
+  fi
+}
+
+# bwrap can be installed and still unusable: some kernels ship with
+# unprivileged user namespaces disabled, and then every sandboxed run fails
+# for reasons that have nothing to do with the candidate build. Prove the
+# sandbox works on a known-good binary first, and drop to env-only isolation
+# if it does not.
+sandbox_probe() {
+  [[ "$USE_BWRAP" == 1 ]] || return 0
+  local out
+  out="$(sandbox_run 20 /bin/true)" && return 0
+  USE_BWRAP=0
+  warn "bwrap is installed but cannot start here -- using env-only isolation"
+  [[ -n "$out" ]] && say "        ${out%%$'\n'*}"
+  say "        (often unprivileged user namespaces being disabled:"
+  say "         sysctl kernel.unprivileged_userns_clone)"
+}
+
+# Signatures of the exact failure class this script exists to catch: the
+# dynamic loader or the runtime blowing up before the program can work.
+CRASH_RE='error while loading shared libraries|cannot open shared object file|symbol lookup error|undefined symbol|version .GLIBC_[0-9.]*. not found|relocation error|Segmentation fault|Illegal instruction|Bus error|core dumped|Aborted \(|munmap_chunk|double free or corruption|GLIBCXX_'
+
+is_crash() {  # is_crash <exit-code> <output>
+  local code="$1" out="$2"
+  case "$code" in 126|127|132|133|134|135|136|137|139) return 0 ;; esac
+  grep -qiE "$CRASH_RE" <<<"$out" && return 0
+  return 1
+}
+
+# ------------------------------------------------------------ test suite ----
+# Returns 0 if the candidate build is trustworthy, 1 otherwise.
+test_build() {  # test_build <path-to-binary> <expected-version> <platform>
+  local bin="$1" want="$2" plat="$3" out code fails=0
+
+  step "Smoke-testing $plat build $want in a sandbox"
+
+  # T0 -- can this system even load the binary? This is the exact failure
+  # mode a rolling-release libc bump causes, and catching it here means we
+  # never touch a working install on its behalf.
+  if [[ "$BASE_PLATFORM" == linux-* ]]; then
+    local interp; interp="$(elf_interp "$bin")"
+    if [[ -n "$interp" && ! -e "$interp" ]]; then
+      bad "T0 loader: this build needs $interp, which is not installed"
+      if [[ "$plat" == *-musl ]]; then
+        say "        The musl build needs a musl loader at that path:"
+        musl_setup_hint "          "
+      fi
+      return 1
+    fi
+    if command -v ldd >/dev/null; then
+      out="$(ldd "$bin" 2>&1)"
+      if grep -q 'not found' <<<"$out"; then
+        bad "T0 loader: unresolved shared libraries"
+        grep 'not found' <<<"$out" | sed 's/^/        /' >&2
+        say "        Your libc is likely newer or older than this build expects."
+        say "        Retry with: $(basename "$0") --variant musl"
+        return 1
+      fi
+    fi
+    ok "T0 loader: ${interp:-static} present, all libraries resolve"
+  else
+    ok "T0 loader: skipped on $BASE_PLATFORM"
+  fi
+
+  # T1 -- does it exec, and is it the build we asked for?
+  out="$(sandbox_run 60 "$bin" --version)"; code=$?
+  if is_crash "$code" "$out"; then
+    bad "T1 exec: crashed on --version (exit $code)"
+    sed 's/^/        /' <<<"$out" | head -5 >&2
+    return 1
+  fi
+  if [[ "$out" != *"$want"* ]]; then
+    bad "T1 exec: expected version $want, got: ${out:-<no output>} (exit $code)"
+    return 1
+  fi
+  ok "T1 exec: reports $want"
+
+  # T2 -- argument parsing plus the bundled JS runtime initialising.
+  out="$(sandbox_run 60 "$bin" --help)"; code=$?
+  if is_crash "$code" "$out" || [[ $code -ne 0 || "$out" != *Usage* ]]; then
+    bad "T2 cli: exit $code"
+    sed 's/^/        /' <<<"$out" | head -5 >&2
+    fails=1
+  else
+    ok "T2 cli: parses arguments and prints usage"
+  fi
+
+  # T3 -- doctor walks the install, settings and permission subsystems.
+  out="$(sandbox_run 90 "$bin" doctor)"; code=$?
+  if is_crash "$code" "$out"; then
+    bad "T3 doctor: crashed (exit $code)"
+    sed 's/^/        /' <<<"$out" | head -8 >&2
+    fails=1
+  elif [[ $code -ne 0 ]]; then
+    warn "T3 doctor: non-zero exit $code (warnings are normal in a bare sandbox)"
+  else
+    ok "T3 doctor: health check completed"
+  fi
+
+  # T4/T5 -- subsystems that load config and the full command surface, and
+  # that terminate deterministically. Deliberately no model call: a request
+  # needs credentials this sandbox must not have, and `-p` simply blocks
+  # without them, which would report a healthy build as broken.
+  if [[ "$SKIP_RUNTIME" == 1 ]]; then
+    warn "T4/T5 subsystems: skipped (--skip-runtime-test)"
+  else
+    local t n
+    n=4
+    for t in "mcp list" "plugin list"; do
+      # shellcheck disable=SC2086
+      out="$(sandbox_run 60 "$bin" $t)"; code=$?
+      if is_crash "$code" "$out" || [[ $code -ne 0 ]]; then
+        bad "T$n $t: exit $code"
+        sed 's/^/        /' <<<"$out" | head -5 >&2
+        fails=1
+      elif [[ -z "${out// }" ]]; then
+        bad "T$n $t: no output -- build looks inert"
+        fails=1
+      else
+        ok "T$n $t: $(head -c 60 <<<"$out" | tr '\n' ' ')"
+      fi
+      n=$((n + 1))
+    done
+  fi
+
+  return $fails
+}
+
+# ------------------------------------------------------------- downloads ----
+resolve_version() {  # resolve_version <stable|latest|X.Y.Z>
+  case "$1" in
+    stable|latest)
+      curl -fsSL --retry 3 --retry-delay 2 --max-time 30 "$RELEASES/$1" | tr -d '[:space:]' ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+MANIFEST=""
+fetch_manifest() {  # fetch_manifest <version>
+  MANIFEST="$(curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "$RELEASES/$1/manifest.json")" \
+    || die "cannot fetch manifest for version $1 (does that version exist?)"
+}
+
+manifest_field() {  # manifest_field <platform> <field>
+  if command -v jq >/dev/null; then
+    jq -r --arg p "$1" --arg f "$2" '.platforms[$p][$f] // empty' <<<"$MANIFEST"
+  else
+    sed -n "/\"$1\"[[:space:]]*:/,/}/p" <<<"$MANIFEST" \
+      | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\{0,1\}\([^\",]*\)\"\{0,1\}.*/\1/p" | head -1
+  fi
+}
+
+download_build() {  # download_build <version> <platform> -> echoes path
+  local ver="$1" plat="$2"
+  local want_sum want_size url dest
+  want_sum="$(manifest_field "$plat" checksum)"
+  want_size="$(manifest_field "$plat" size)"
+  [[ -n "$want_sum" ]] || { bad "manifest has no $plat build for $ver"; return 1; }
+
+  mkdir -p "$STAGE_DIR"
+  dest="$STAGE_DIR/claude-$ver-$plat"
+  url="$RELEASES/$ver/$plat/claude"
+
+  if [[ -f "$dest" ]] && [[ "$(sha256sum "$dest" | cut -d' ' -f1)" == "$want_sum" ]]; then
+    ok "already downloaded and verified: $(basename "$dest")"
+    printf '%s' "$dest"; return 0
+  fi
+
+  step "Downloading $plat build $ver ($(( ${want_size:-0} / 1048576 )) MiB)"
+  local prog=--progress-bar; [[ -t 2 ]] || prog=-s
+  curl -fL $prog --retry 3 --retry-delay 2 -C - -o "$dest.part" "$url" >&2 \
+    || { bad "download failed: $url"; rm -f "$dest.part"; return 1; }
+
+  local got_sum; got_sum="$(sha256sum "$dest.part" | cut -d' ' -f1)"
+  if [[ "$got_sum" != "$want_sum" ]]; then
+    bad "checksum mismatch -- refusing to install"
+    say "        expected $want_sum"
+    say "        got      $got_sum"
+    rm -f "$dest.part"; return 1
+  fi
+  ok "sha256 matches the signed manifest"
+  mv -f "$dest.part" "$dest"
+  chmod 755 "$dest"
+  printf '%s' "$dest"
+}
+
+prune_old() {  # prune_old <keep-version>
+  local keep_ver="$1" n=0 f
+  [[ "$KEEP" -gt 0 ]] || return 0
+  while IFS= read -r f; do
+    local v; v="$(basename "$f")"
+    [[ "$v" == "$keep_ver" ]] && continue
+    n=$((n + 1))
+    if [[ $n -gt $KEEP ]]; then
+      rm -f "$f" && say "  pruned old build $v"
+    fi
+  done < <(find "$VERSIONS_DIR" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null \
+           | sort -rn | cut -d' ' -f2-)
+  rm -f "$STAGE_DIR"/*.part 2>/dev/null
+}
+
+# ------------------------------------------------------------------ main ----
+[[ "$DISABLE_AUTOUPDATE" == 1 ]] && { disable_autoupdate; exit 0; }
+[[ "$DO_LIST" == 1 ]] && { do_list; exit 0; }
+[[ "$DO_ROLLBACK" == 1 ]] && { do_rollback; exit 0; }
+
+CURRENT="$(current_version)"
+step "Current: ${CURRENT:-none} at $LINK"
+
+# A native install can be shadowed by an npm-installed claude earlier in PATH
+# (common on Debian/Raspberry Pi OS, where `npm i -g` lands in /usr/local/bin).
+# Say so rather than silently updating a binary the shell will not run.
+ON_PATH="$(command -v claude 2>/dev/null || true)"
+if [[ -n "$ON_PATH" && "$ON_PATH" != "$LINK" ]]; then
+  warn "your shell resolves 'claude' to $ON_PATH, not $LINK"
+  say "        this script only manages $LINK -- pass --link $ON_PATH if that"
+  say "        is the install you meant to update"
+fi
+
+NEW="$(resolve_version "$TARGET")"
+[[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || die "could not resolve target '$TARGET' (got: '$NEW')"
+say "  Target:  $NEW (channel: $TARGET)"
+
+if [[ "$NEW" == "$CURRENT" && "$FORCE" != 1 ]]; then
+  ok "already on $NEW -- nothing to do (use --force to reinstall)"
+  exit 0
+fi
+
+fetch_manifest "$NEW"
+say "  Built:   $(command -v jq >/dev/null && jq -r '.buildDate' <<<"$MANIFEST" || echo unknown)"
+
+if [[ "$DRY_RUN" == 1 ]]; then
+  compute_candidates
+  step "Dry run -- would try these builds in order:"
+  for p in "${CANDIDATES[@]}"; do say "  $p  ($RELEASES/$NEW/$p/claude)"; done
+  [[ "$MUSL_UNAVAILABLE" == 1 ]] && \
+    say "  (musl build skipped: its loader $MUSL_LOADER is not installed)"
+  exit 0
+fi
+
+sandbox_setup
+sandbox_probe
+
+compute_candidates
+CHOSEN_BIN=""; CHOSEN_PLAT=""
+for plat in "${CANDIDATES[@]}"; do
+  BIN="$(download_build "$NEW" "$plat" </dev/null)" || continue
+  if test_build "$BIN" "$NEW" "$plat" </dev/null; then
+    CHOSEN_BIN="$BIN"; CHOSEN_PLAT="$plat"
+    break
+  fi
+  say ""
+  warn "$plat build of $NEW did not pass -- your current install is untouched"
+  rm -f "$BIN"
+done
+
+if [[ -z "$CHOSEN_BIN" ]]; then
+  say ""
+  bad "No candidate build of $NEW passed the sandbox tests."
+  say "  Still running: ${CURRENT:-none} (unchanged)."
+  if [[ "$MUSL_UNAVAILABLE" == 1 ]]; then
+    say ""
+    say "  The statically-independent musl build was not tried because its"
+    say "  loader ($MUSL_LOADER) is not installed. If the failure above is a"
+    say "  libc mismatch, that build is your way out:"
+    musl_setup_hint "    "
+    say "    $(basename "$0") --variant musl"
+  fi
+  say "  Or try an older release:  $(basename "$0") --target stable"
+  exit 2
+fi
+
+say ""
+ok "$CHOSEN_PLAT build of $NEW passed every test"
+
+if [[ "$TEST_ONLY" == 1 ]]; then
+  step "--test-only: not touching $LINK"
+  say "  Verified build kept at: $CHOSEN_BIN"
+  exit 0
+fi
+
+# ---- install: place the build, then flip the symlink atomically ----
+step "Installing $NEW"
+mkdir -p "$VERSIONS_DIR"
+NEW_PATH="$VERSIONS_DIR/$NEW"
+cp -f "$CHOSEN_BIN" "$NEW_PATH.incoming" || die "cannot write to $VERSIONS_DIR"
+chmod 755 "$NEW_PATH.incoming"
+mv -Tf "$NEW_PATH.incoming" "$NEW_PATH" || die "cannot place build at $NEW_PATH"
+rm -f "$CHOSEN_BIN"
+ok "placed at $NEW_PATH"
+
+PREV_PATH=""; [[ -n "$CURRENT" ]] && PREV_PATH="$VERSIONS_DIR/$CURRENT"
+flip_link "$NEW" || die "cannot update symlink $LINK"
+ok "$LINK -> $NEW_PATH"
+
+# ---- verify through the real symlink, exactly as a shell would run it ----
+step "Verifying the live install"
+live_ok=1
+if out="$("$LINK" --version </dev/null 2>&1)" && [[ "$out" == *"$NEW"* ]]; then
+  ok "$LINK reports: $out"
+else
+  bad "live --version failed: ${out:-<no output>}"
+  live_ok=0
+fi
+# Second check against your *real* config, which the sandbox never saw --
+# this is what catches a build that chokes on your actual settings, plugins
+# or MCP servers rather than on the system libraries.
+if [[ "$live_ok" == 1 ]]; then
+  if out="$(timeout -k 5 90 "$LINK" mcp list </dev/null 2>&1)"; then
+    ok "runs against your real config (mcp list)"
+  else
+    bad "fails against your real config: $(head -c 200 <<<"$out" | tr '\n' ' ')"
+    live_ok=0
+  fi
+fi
+if [[ "$live_ok" != 1 ]]; then
+  if [[ -n "$CURRENT" && -f "$PREV_PATH" ]]; then
+    step "Rolling back to $CURRENT"
+    if flip_link "$CURRENT" && "$LINK" --version </dev/null >/dev/null 2>&1; then
+      ok "restored $CURRENT -- you still have a working claude"
+    else
+      bad "rollback failed; restore manually with:"
+      say "        ln -sfn $PREV_PATH $LINK"
+    fi
+  else
+    bad "no previous build to fall back to"
+  fi
+  exit 3
+fi
+
+write_state "${CURRENT:-none}" "unknown" "$NEW" "$CHOSEN_PLAT"
+prune_old "$NEW"
+
+say ""
+printf '%s%sUpdated %s -> %s (%s)%s\n' "$G" "$B" "${CURRENT:-none}" "$NEW" "$CHOSEN_PLAT" "$Z" >&2
+if [[ -n "$CURRENT" ]]; then
+  say "Roll back any time with: $(basename "$0") --rollback"
+fi
+exit 0

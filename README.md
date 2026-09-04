@@ -67,6 +67,7 @@ The scripts perform the following actions:
   * Installs Python web stack and dev tools (`pylint`, `pytest`, `Flask`, `pymysql`, `requests`, `cryptography`, etc.).
   * Installs and updates the **ALE** Vim plugin for linting and syntax checking.
   * Installs the **Antigravity CLI** (`agy`) to enable terminal-based AI chat.
+  * Installs `bubblewrap`, used to sandbox `claude-safe-update` (see below).
 
 <!-- end list -->
 
@@ -137,6 +138,41 @@ Adds standard clipboard commands that dynamically adapt to your environment:
 * Configures preferred model preferences.
 * Pre-configures command execution permissions for typical developer workflows (e.g., git, pylint, shellcheck).
 * Registers trusted workspace directories.
+
+### Claude Code Safe Updater (`~/bin/claude-safe-update`)
+
+`link_dotfiles.py` links `bin/claude-safe-update` into `~/bin`, which
+`~/.bashrc` already puts on `PATH`. Use it instead of `claude update`.
+
+The stock updater flips the `claude` symlink to a new build without checking
+that the build runs, so a libc mismatch or a bad build window leaves you with
+no working `claude` and a manual rollback to do. This script instead:
+
+  * resolves the target version and verifies the download's sha256 against the
+    release manifest;
+  * smoke-tests the new build in a `bubblewrap` sandbox with your real `HOME`,
+    credentials, settings and MCP servers hidden from it;
+  * only then flips the symlink, re-verifies through it against your real
+    config, and rolls back automatically if that fails.
+
+`~/.bashrc` also exports `DISABLE_AUTOUPDATER=1` so Claude Code does not
+replace its own binary behind your back.
+
+```bash
+claude-safe-update              # update to the latest release, gated by tests
+claude-safe-update --dry-run    # resolve and report, download nothing
+claude-safe-update --test-only  # test the new build without installing it
+claude-safe-update --list       # show installed builds
+claude-safe-update --rollback   # revert to the previously linked version
+claude-safe-update --help       # all options
+```
+
+It runs on both Arch/CachyOS and Debian/Raspberry Pi OS: only `curl` and GNU
+coreutils are required, `bubblewrap` is optional (it falls back to env-only
+isolation, including when `bwrap` is installed but unprivileged user
+namespaces are disabled), and package-manager-specific advice is printed for
+whichever distro it finds. A 64-bit OS is required — there is no 32-bit build,
+so use the arm64 Raspberry Pi OS image.
 
 ### Window Manager (`~/.config/labwc/rc.xml`)
 
