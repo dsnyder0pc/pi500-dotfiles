@@ -260,6 +260,43 @@ else
 fi
 echo ""
 
+# 1d. Disable USB autosuspend for Realtek Bluetooth adapters (Idempotent)
+# Realtek USB Bluetooth (seen on an RTL8821C, 0bda:c821) can wedge after autosuspend:
+# a BLE mouse that idles out never reconnects, and bluetoothctl reports
+# org.bluez.Error.InProgress until the adapter is power-cycled.
+echo "1d. Checking for Realtek USB Bluetooth adapters (btusb autosuspend)..."
+BTUSB_CONF="/etc/modprobe.d/btusb-no-autosuspend.conf"
+BTUSB_OPTION="options btusb enable_autosuspend=n"
+REALTEK_BT_DEVS=()
+for intf in /sys/bus/usb/drivers/btusb/*:*; do
+  [ -e "$intf" ] || continue
+  usbdev=$(dirname "$(readlink -f "$intf")")
+  if [ "$(cat "$usbdev/idVendor" 2>/dev/null)" = "0bda" ]; then
+    REALTEK_BT_DEVS+=("$usbdev")
+  fi
+done
+
+if [ ${#REALTEK_BT_DEVS[@]} -eq 0 ]; then
+  echo "   No Realtek USB Bluetooth adapter found. Skipping."
+else
+  if [ "$(cat "$BTUSB_CONF" 2>/dev/null)" = "$BTUSB_OPTION" ]; then
+    echo "   $BTUSB_CONF is already in place."
+  else
+    echo "   Writing $BTUSB_CONF (takes effect at next boot or btusb reload)..."
+    echo "$BTUSB_OPTION" | sudo tee "$BTUSB_CONF" >/dev/null
+  fi
+  # Apply to the running system too, so no reboot is needed.
+  for usbdev in $(printf '%s\n' "${REALTEK_BT_DEVS[@]}" | sort -u); do
+    if [ "$(cat "$usbdev/power/control")" != "on" ]; then
+      echo "   Disabling runtime autosuspend on $(basename "$usbdev") now..."
+      echo on | sudo tee "$usbdev/power/control" >/dev/null
+    else
+      echo "   Runtime autosuspend already disabled on $(basename "$usbdev")."
+    fi
+  done
+fi
+echo ""
+
 # 2. Install Pyenv (Idempotent)
 echo "2. Installing pyenv..."
 if [ ! -d "$HOME/.pyenv" ]; then

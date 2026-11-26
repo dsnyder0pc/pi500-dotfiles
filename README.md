@@ -62,6 +62,7 @@ The scripts perform the following actions:
 
   * Installs system dependencies (`base-devel`/`build-essential`, `vim`, `tmux`, `mosh`, `ufw`, `tk`, `curl`, `nginx`, `mariadb`, `uwsgi`, etc. + Wayland/GUI tools if not headless).
   * Configures the **ufw** firewall for SSH and **mosh** (see below).
+  * *(Arch only)* If a Realtek USB Bluetooth adapter is present, disables `btusb` autosuspend (`/etc/modprobe.d/btusb-no-autosuspend.conf`, plus the running device). These adapters can wedge after autosuspend so a BLE mouse never reconnects (`org.bluez.Error.InProgress`) until Bluetooth is toggled.
   * Installs and configures **pyenv**.
   * Installs the **latest stable Python 3.x** and sets it as the global default.
   * Installs Python web stack and dev tools (`pylint`, `pytest`, `Flask`, `pymysql`, `requests`, `cryptography`, etc.).
