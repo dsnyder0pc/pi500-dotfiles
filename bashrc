@@ -174,7 +174,7 @@ fi
 
 if [ -x "$HOME/bin/monitor_audiolinux" ]; then
   echo ""
-  "$HOME/bin/monitor_audiolinux"
+  "$HOME/bin/monitor_audiolinux" --daily
 fi
 
 al_flash() {
@@ -308,3 +308,25 @@ rdap() {
 }
 
 export DISABLE_AUTOUPDATER=1
+
+# Settings for this machine only (addresses, hosts). Not tracked in this repo.
+if [ -f "$HOME/.bashrc.local" ]; then
+  # shellcheck disable=SC1091
+  . "$HOME/.bashrc.local"
+fi
+
+# Reconnect a Bluetooth mouse that gets stuck after monitor sleep
+# (bluetoothctl connect -> org.bluez.Error.InProgress). Power-cycles the adapter.
+# Set MOUSE_MAC in ~/.bashrc.local.
+mouse() {
+    local mac="${1:-$MOUSE_MAC}"
+    if [ -z "$mac" ]; then
+        >&2 echo "Usage: mouse <MAC>  (or set MOUSE_MAC in ~/.bashrc.local)"
+        return 1
+    fi
+    bluetoothctl power off
+    sleep 1
+    bluetoothctl power on
+    sleep 2
+    bluetoothctl connect "$mac"
+}

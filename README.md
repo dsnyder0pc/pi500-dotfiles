@@ -69,6 +69,11 @@ The scripts perform the following actions:
   * Installs and updates the **ALE** Vim plugin for linting and syntax checking.
   * Installs the **Antigravity CLI** (`agy`) to enable terminal-based AI chat.
   * Installs `bubblewrap`, used to sandbox `claude-safe-update` (see below).
+  * *(Arch only)* Installs everyday command-line tools (`github-cli`, `podman`, `rsync`, `htop`, `iperf3`, `fio`, `tcpdump`, etc.) and, if not headless, printing support and desktop apps (Chrome, Discord, GIMP, Kodi, KRDC, OBS, Remmina, Raspberry Pi Imager, VLC, Zoom).
+  * *(Arch only)* Turns on `.local` name lookups (Avahi and `nss-mdns`).
+  * *(Arch only)* Sets `CleanAfter` for `paru`. Without it, packages that always download from the same URL, such as `roonserver`, rebuild from the old file and never really update.
+  * *(Arch only)* Enables the SSH server with password logins off, but only if `~/.ssh/authorized_keys` already holds a key. Skip with `--no-ssh`.
+  * *(Arch only)* Installs **Claude Code** if it is missing.
 
 <!-- end list -->
 
@@ -101,13 +106,20 @@ Flags (accepted by both scripts):
 | `--mosh-open` | Allow `mosh` from **any** address rather than a single subnet. |
 | `--no-firewall` | Skip firewall configuration entirely. |
 
-> **Note:** `mosh` needs a running SSH server to bootstrap a session. The scripts
-> report if one is not running, but do not enable it for you:
+> **Note:** `mosh` needs a running SSH server to bootstrap a session. The Arch
+> script enables one if you already have an authorized key (see above). Otherwise
+> the scripts only report that none is running:
 > `sudo systemctl enable --now sshd` (`ssh` on Raspberry Pi OS / Debian).
 
 -----
 
 ## 📝 Customizations Included
+
+### Machine-Specific Settings (`~/.bashrc.local`)
+
+`~/.bashrc` sources `~/.bashrc.local` if it exists. Keep addresses, host names
+and anything else private to one machine there; it is not part of this repo.
+For example, `MOUSE_MAC` sets the Bluetooth mouse that `mouse` reconnects.
 
 ### Shell Aliases and Clipboard (`~/.bash_aliases`)
 

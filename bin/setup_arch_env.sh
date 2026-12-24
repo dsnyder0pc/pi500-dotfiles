@@ -35,7 +35,9 @@ NAV_REPO="https://github.com/christoomey/vim-tmux-navigator.git"
 PACMAN_COMMON_DEPS=(
   base-devel git zlib bzip2 xz expat libffi openssl ncurses readline util-linux db gdbm sqlite
   vim keychain shellcheck tmux mosh tk curl jq yq mariadb nginx uwsgi uwsgi-plugin-python bc ufw
-  bubblewrap
+  bubblewrap openssh avahi nss-mdns
+  cmake rsync github-cli npm podman pigz zip tree htop codespell flac
+  fio f3 iperf3 tcpdump wireshark-cli whois
 )
 
 AUR_COMMON_DEPS=(
@@ -44,10 +46,12 @@ AUR_COMMON_DEPS=(
 
 PACMAN_GUI_DEPS=(
   noto-fonts-emoji libpeas grim slurp wl-clipboard
+  cups hplip system-config-printer
+  discord gimp kodi krdc freerdp remmina obs-studio rpi-imager vlc vlc-plugins-all
 )
 
 AUR_GUI_DEPS=(
-  xvile
+  xvile google-chrome zoom
 )
 
 # --- Auto-detection of Headless / Desktop Environment ---
@@ -62,6 +66,7 @@ fi
 # Support manual override via flags
 NONINTERACTIVE=false
 FIREWALL=true
+SSH_SETUP=true
 MOSH_OPEN=false
 LAN_SUBNET="${LAN_SUBNET:-}"
 for arg in "$@"; do
@@ -70,6 +75,7 @@ for arg in "$@"; do
     --gui) HEADLESS=false ;;
     -y|--non-interactive|--batch) NONINTERACTIVE=true ;;
     --no-firewall) FIREWALL=false ;;
+    --no-ssh) SSH_SETUP=false ;;
     --mosh-open) MOSH_OPEN=true ;;
     --lan-subnet=*) LAN_SUBNET="${arg#*=}" ;;
   esac
@@ -131,6 +137,18 @@ else
   echo "   All required official Pacman packages are already installed."
 fi
 
+# Paru keeps downloaded sources between builds. Packages whose download URL never
+# changes (roonserver) then rebuild from the old file and never really update, so
+# have paru delete downloads and build files after each install.
+PARU_CONF="$HOME/.config/paru/paru.conf"
+if [ ! -e "$PARU_CONF" ]; then
+  echo "   Writing $PARU_CONF (CleanAfter)..."
+  mkdir -p "$(dirname "$PARU_CONF")"
+  printf 'Include = /etc/paru.conf\n\n[options]\nCleanAfter\n' > "$PARU_CONF"
+elif ! grep -qE '^[[:space:]]*CleanAfter' "$PARU_CONF"; then
+  echo "   NOTE: $PARU_CONF exists without CleanAfter. Add it under [options]."
+fi
+
 AUR_DEPS_NEEDED=()
 for dep in "${AUR_DEPS[@]}"; do
   if ! is_pacman_installed "$dep"; then
@@ -179,7 +197,7 @@ echo ""
 echo "1b. Configuring, starting and securing system services (MariaDB, NGINX)..."
 if is_pacman_installed "mariadb"; then
   # On Arch, we must check if the database directory is initialized before starting
-  if [ ! -d "/var/lib/mysql/mysql" ]; then
+  if ! sudo test -d /var/lib/mysql/mysql; then
     echo "   Initializing MariaDB data directory..."
     sudo mariadb-install-db --user=mysql --basedir=/usr --datadir=/var/lib/mysql
   else
@@ -210,6 +228,51 @@ fi
 if is_pacman_installed "nginx"; then
   echo "   Enabling and starting NGINX service..."
   sudo systemctl enable --now nginx
+fi
+
+if is_pacman_installed "cups"; then
+  echo "   Enabling and starting CUPS (printing)..."
+  sudo systemctl enable --now cups
+fi
+
+# Resolve and announce .local names
+if is_pacman_installed "avahi" && is_pacman_installed "nss-mdns"; then
+  echo "   Enabling and starting Avahi (.local names)..."
+  sudo systemctl enable --now avahi-daemon
+  if grep -qE '^hosts:.*mdns' /etc/nsswitch.conf; then
+    echo "   nsswitch.conf already looks up .local names."
+  else
+    echo "   Adding mdns_minimal to the hosts line in /etc/nsswitch.conf..."
+    sudo sed -i -E '/^hosts:/ s/(resolve|files|dns)/mdns_minimal [NOTFOUND=return] \1/' /etc/nsswitch.conf
+  fi
+fi
+echo ""
+
+# 1b-2. SSH server, keys only (Idempotent)
+# Password logins are turned off only when a key is already authorized, so this
+# cannot lock you out. Without a key, sshd is left exactly as it was.
+echo "1b-2. Configuring the SSH server for key-only logins..."
+if [ "$SSH_SETUP" != true ]; then
+  echo "   Skipping SSH configuration (--no-ssh)."
+elif ! grep -qsE '^[^#]*(ssh-|ecdsa-|sk-)' "$HOME/.ssh/authorized_keys"; then
+  echo "   NOTE: no key in ~/.ssh/authorized_keys, so sshd was left alone."
+  echo "         Add one and re-run this script."
+else
+  sudo ssh-keygen -A >/dev/null
+  if sudo sshd -T 2>/dev/null | grep -qix 'passwordauthentication no'; then
+    echo "   Password logins are already disabled."
+  else
+    echo "   Disabling password logins..."
+    printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | \
+      sudo tee /etc/ssh/sshd_config.d/10-key-only.conf >/dev/null
+  fi
+  if sudo sshd -T 2>/dev/null | grep -qix 'passwordauthentication no'; then
+    sudo systemctl enable --now sshd
+    sudo systemctl reload sshd
+  else
+    echo "   WARNING: password logins still appear to be enabled; not enabling sshd."
+    echo "            Check /etc/ssh/sshd_config and /etc/ssh/sshd_config.d/."
+  fi
 fi
 echo ""
 
@@ -473,6 +536,15 @@ if [ ! -f "$HOME/.local/bin/agy" ]; then
   curl -fsSL https://antigravity.google/cli/install.sh | bash
 else
   echo "   Antigravity CLI (agy) is already installed."
+fi
+echo ""
+
+# 10. Install Claude Code (Idempotent). Update it with claude-safe-update.
+echo "10. Installing Claude Code..."
+if [ ! -e "$HOME/.local/bin/claude" ]; then
+  curl -fsSL https://claude.ai/install.sh | bash
+else
+  echo "   Claude Code is already installed."
 fi
 echo ""
 
